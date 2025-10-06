@@ -1,0 +1,110 @@
+---
+- name: Deploy HashiCorp Vault PKI Server
+  hosts: vault
+  become: true
+  vars:
+    vault_domain: "vault.local"
+    vault_cn: "vault.local"
+    vault_dir: "/opt/vault"
+    vault_tls_dir: "/opt/vault/tls"
+
+  tasks:
+    - name: Add HashiCorp repo for RHEL 9 (works on Rocky 10)
+      copy:
+        dest: /etc/yum.repos.d/hashicorp.repo
+        content: |
+          [hashicorp]
+          name=Hashicorp Stable - RHEL 9
+          baseurl=https://rpm.releases.hashicorp.com/RHEL/9/x86_64/stable
+          enabled=1
+          gpgcheck=1
+          gpgkey=https://rpm.releases.hashicorp.com/gpg
+
+    - name: Install Vault and dependencies
+      dnf:
+        name:
+          - vault
+          - unzip
+          - policycoreutils-python-utils
+          - firewalld
+        state: present
+
+    - name: Enable and start firewalld
+      systemd:
+        name: firewalld
+        state: started
+        enabled: true
+
+    - name: Create Vault directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: vault
+        group: vault
+        mode: "0750"
+      loop:
+        - "{{ vault_dir }}/data"
+        - "{{ vault_tls_dir }}"
+
+    - name: Generate self-signed TLS certificate for Vault
+      command: >
+        openssl req -x509 -nodes -days 365 -newkey rsa:2048
+        -keyout {{ vault_tls_dir }}/tls.key
+        -out {{ vault_tls_dir }}/tls.crt
+        -subj "/CN={{ vault_cn }}"
+        -addext "subjectAltName = IP:127.0.0.1,DNS:{{ vault_domain }}"
+      args:
+        creates: "{{ vault_tls_dir }}/tls.crt"
+
+    - name: Add Vault CA cert to system trust
+      copy:
+        src: "{{ vault_tls_dir }}/tls.crt"
+        dest: /etc/pki/ca-trust/source/anchors/vault-ca.crt
+        remote_src: true
+      notify: update ca trust
+
+    - name: Create Vault configuration
+      copy:
+        dest: /etc/vault.d/vault.hcl
+        owner: vault
+        group: vault
+        mode: "0640"
+        content: |
+          storage "file" {
+            path = "{{ vault_dir }}/data"
+          }
+
+          listener "tcp" {
+            address       = "0.0.0.0:8200"
+            tls_cert_file = "{{ vault_tls_dir }}/tls.crt"
+            tls_key_file  = "{{ vault_tls_dir }}/tls.key"
+          }
+
+          ui = true
+
+    - name: Set proper ownership for TLS files
+      file:
+        path: "{{ item }}"
+        owner: vault
+        group: vault
+        mode: "0640"
+      loop:
+        - "{{ vault_tls_dir }}/tls.key"
+        - "{{ vault_tls_dir }}/tls.crt"
+
+    - name: Open firewall for Vault
+      firewalld:
+        port: 8200/tcp
+        permanent: true
+        state: enabled
+        immediate: true
+
+    - name: Enable and start Vault service
+      systemd:
+        name: vault
+        enabled: true
+        state: started
+
+  handlers:
+    - name: update ca trust
+      command: update-ca-trust
